@@ -1,23 +1,23 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use std::io::{BufRead, BufReader};
+use std::io::{Write, BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-
 use color_eyre::Result;
 use ratatui::{
-    crossterm::event::{self, Event, KeyCode},
+    crossterm::{event::{self, Event, KeyCode}, 
+    cursor::MoveTo,
+    queue,
+    style::{Color as CColor, Print, ResetColor, SetForegroundColor}
+    },
     layout::Rect,
-    style::{Color, Style, Stylize},
-    symbols::{self},
-    text::Span,
-    widgets::{Axis, Block, Chart, Dataset, GraphType},
-    DefaultTerminal, Frame,
+    DefaultTerminal,
 };
 
-const ARRAY_HISTORY: usize = 32;    // how long data stays
+const ARRAY_HISTORY: usize = 16;    // how long data stays
 const X_WINDOW: [f64; 2] = [-160.0, 160.0];     // x and y window
-const Y_WINDOW: [f64; 2] = [-90.0, 90.0];       // change to aspect ratio
+const Y_WINDOW: [f64; 2] = [-100.0, 100.0];       // change to aspect ratio
 const OTD_DAEMON_LOCATION: &str = "/home/user/OpenTabletDriver/bin/OpenTabletDriver.Daemon";
 
 fn main() -> Result<()> {
@@ -29,13 +29,76 @@ fn main() -> Result<()> {
 }
 
 struct App {
-    window: [f64; 2],
+}
+
+const BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+struct FastPlot {
+    prev: HashMap<(u16, u16), (u8, usize)>,
+    cur: HashMap<(u16, u16), (u8, usize)>,  
+}
+
+impl FastPlot {
+    fn new() -> Self {
+        Self { prev: HashMap::new(), cur: HashMap::new() }
+    }
+
+    fn reset(&mut self) {
+        self.prev.clear();
+        self.prev.clear();
+    }
+
+    fn update<W: Write>(
+        &mut self,
+        out: &mut W,
+        series: &[(&[(f64, f64)], CColor)],
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<()> {
+        self.cur.clear();
+        self.cur.clear();
+        let dw = cols as f64 * 2.0;
+        let dh = rows as f64 * 4.0;
+        for (i, (pts, _)) in series.iter().enumerate() {
+            for &(x, y) in pts.iter() {
+                if x < X_WINDOW[0] || x > X_WINDOW[1] || y < Y_WINDOW[0] || y > Y_WINDOW[1] {
+                    continue;
+                }
+                let px = (((x - X_WINDOW[0]) / (X_WINDOW[1] - X_WINDOW[0])) * (dw - 1.0)) as usize;
+                let py = (((Y_WINDOW[1] - y) / (Y_WINDOW[1] - Y_WINDOW[0])) * (dh - 1.0)) as usize;
+                let key = ((px / 2) as u16, (py / 4) as u16);
+                let entry = self.cur.entry(key).or_insert((0, i));
+                if entry.1 != i {
+                    *entry = (0, i); 
+                }
+                entry.0 |= BITS[py % 4][px % 2];
+            }
+        }
+
+        for key in self.prev.keys() {
+            if !self.cur.contains_key(key) {
+                queue!(out, MoveTo(key.0, key.1), Print(' '))?;
+            }
+        }
+
+        for (key, val) in &self.cur {
+            if self.prev.get(key) != Some(val) {
+                let glyph = char::from_u32(0x2800 + val.0 as u32).unwrap();
+                queue!(out, MoveTo(key.0, key.1), SetForegroundColor(series[val.1].1), Print(glyph))?;
+            }
+        }
+
+        queue!(out, ResetColor)?;
+        out.flush()?;
+
+        std::mem::swap(&mut self.prev, &mut self.cur);
+        Ok(())
+    }
 }
 
 impl App {
     fn new() -> Self {
         Self {
-            window: X_WINDOW,
         }
     }
 
@@ -135,36 +198,35 @@ impl App {
         let mut arraya: [(f64, f64); ARRAY_HISTORY] = [(0.0_f64, 0.0_f64); ARRAY_HISTORY];
         let mut arrayj: [(f64, f64); ARRAY_HISTORY] = [(0.0_f64, 0.0_f64); ARRAY_HISTORY];
         let mut arrays: [(f64, f64); ARRAY_HISTORY] = [(0.0_f64, 0.0_f64); ARRAY_HISTORY];
-        let mut vxdiv: f64 = 1.0;
-        let mut axdiv: f64 = 1.0;
-        let mut jxdiv: f64 = 1.0;
-        let mut sxdiv: f64 = 1.0;
-        let mut vydiv: f64 = 1.0;
-        let mut aydiv: f64 = 1.0;
-        let mut jydiv: f64 = 1.0;
-        let mut sydiv: f64 = 1.0;
-        let zeropoint: [(f64, f64); 2] = [(0.0_f64, 0.0_f64); 2];
-            
-        let tick_rate = Duration::from_nanos(1);
-        let mut last_tick = Instant::now();
+        let zeropoint: [(f64, f64); 1] = [(0.0_f64, 0.0_f64); 1];
+        let mut vdiv: f64 = 1.0;
+        let mut adiv: f64 = 1.0;
+        let mut jdiv: f64 = 1.0;
+        let mut sdiv: f64 = 1.0;
+
+        let mut plot = FastPlot::new();
+        let (mut cols, mut rows) = ratatui::crossterm::terminal::size()?;
 
         let mut mode: u8 = 1;
 
-        terminal.draw(|frame| self.draw(frame, arrayv, arraya, arrayj, arrays, mode, inputsens, zeropoint))?;
+        let mut quit: bool = false;
+        self.redraw_static(&mut terminal, &mut plot, mode, inputsens)?;
+        self.handle_event(&mut terminal, &mut plot, &mut cols, &mut rows, &mut mode, &mut quit, &mut inputsens, &mut vdiv, &mut adiv, &mut jdiv, &mut sdiv)?;
                 
         loop {  
+            let mut quit: bool = false;
             match rx.recv().unwrap() {
                 val if val == "xx".to_string() => {
                     let mut index = ARRAY_HISTORY - 1;
                     
-                    arrayv[0].0 = vxinfo / vxdiv;
-                    arraya[0].0 = axinfo / axdiv;
-                    arrayj[0].0 = jxinfo / jxdiv;
-                    arrays[0].0 = sxinfo / sxdiv;
-                    arrayv[0].1 = vyinfo / vydiv;
-                    arraya[0].1 = ayinfo / aydiv;
-                    arrayj[0].1 = jyinfo / jydiv;
-                    arrays[0].1 = syinfo / sydiv;
+                    arrayv[0].0 = vxinfo / vdiv;
+                    arraya[0].0 = axinfo / adiv;
+                    arrayj[0].0 = jxinfo / jdiv;
+                    arrays[0].0 = sxinfo / sdiv;
+                    arrayv[0].1 = vyinfo / vdiv;
+                    arraya[0].1 = ayinfo / adiv;
+                    arrayj[0].1 = jyinfo / jdiv;
+                    arrays[0].1 = syinfo / sdiv;
             
                         
                     while index > 0 {
@@ -174,192 +236,47 @@ impl App {
                         arrayj[index].0 = arrayj[index - 1].0;
                         arrays[index].0 = arrays[index - 1].0;
 
-                        
                         arrayv[index].1 = arrayv[index - 1].1;
                         arraya[index].1 = arraya[index - 1].1;
                         arrayj[index].1 = arrayj[index - 1].1;
                         arrays[index].1 = arrays[index - 1].1;
                         index = index - 1;
                     }
-                    last_tick = Instant::now()
                 },
-                val if val == "vx".to_string() => {
-                    let vxr: f64 = match rvx.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    vxinfo = vxr;
-                },
-                val if val == "ax".to_string() => {
-                    let axr: f64 = match rax.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    axinfo = axr;
-                },
-                val if val == "jx".to_string() => {
-                    let jxr: f64 = match rjx.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    jxinfo = jxr;
-                },
-                val if val == "sx".to_string() => {
-                    let sxr: f64 = match rsx.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    sxinfo = sxr;
-                },
-                val if val == "vy".to_string() => {
-                    let vyr: f64 = match rvy.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    vyinfo = vyr;
-                },
-                val if val == "ay".to_string() => {
-                    let ayr: f64 = match ray.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    ayinfo = ayr;
-                },
-                val if val == "jy".to_string() => {
-                    let jyr: f64 = match rjy.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    jyinfo = jyr;
-                },
-                val if val == "sy".to_string() => {
-                    let syr: f64 = match rsy.recv().unwrap().trim().parse() {
-                        Ok(num) => num,
-                        Err(_) => 0.01,
-                    };
-                    syinfo = syr;
-                },
+                val if val == "vx".to_string() => { Self::handle_recieve(&rvx, &mut vxinfo); },
+                val if val == "ax".to_string() => { Self::handle_recieve(&rax, &mut axinfo); },
+                val if val == "jx".to_string() => { Self::handle_recieve(&rjx, &mut jxinfo); },
+                val if val == "sx".to_string() => { Self::handle_recieve(&rsx, &mut sxinfo); },
+                val if val == "vy".to_string() => { Self::handle_recieve(&rvy, &mut vyinfo); },
+                val if val == "ay".to_string() => { Self::handle_recieve(&ray, &mut ayinfo); },
+                val if val == "jy".to_string() => { Self::handle_recieve(&rjy, &mut jyinfo); },
+                val if val == "sy".to_string() => { Self::handle_recieve(&rsy, &mut syinfo); },
                 val if val == "dd".to_string() => {                         // actually draw
-                    terminal.draw(|frame| self.draw(frame, arrayv, arraya, arrayj, arrays, mode, inputsens, zeropoint))?;
-                    let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-                    if event::poll(timeout)? {
-                        if let Event::Key(key) = event::read()? {
-                            match key.code { 
-                            KeyCode::Char('q') => {
-                                let _kill = Command::new("pkill")
-                                                        .arg("-f")
-                                                        .arg("OpenTabletDriver.Daemon")
-                                                        .output()
-                                                        .unwrap();
-                                return Ok(());
-                            },
-                            KeyCode::Left => {
-                                if mode > 0 { mode = mode - 1 }
-                                else { mode = 15 };
-                            },
-                            KeyCode::Right => {
-                                if mode < 15 { mode = mode + 1 }
-                                else { mode = 0 };
-                            },
-                            KeyCode::Up => {
-                                match mode {
-                                    0 => { inputsens = inputsens + 0.1 },
-                                    1 => { vxdiv = vxdiv + inputsens;
-                                           vydiv = vydiv + inputsens; },
-                                    2 => { axdiv = axdiv + inputsens;
-                                           aydiv = aydiv + inputsens; },
-                                    4 => { jxdiv = jxdiv + inputsens;
-                                           jydiv = jydiv + inputsens; },
-                                    8 => { sxdiv = sxdiv + inputsens;
-                                           sydiv = sydiv + inputsens; },
-                                    _ => {},
-                                }
-                            },
-                            KeyCode::Down => {
-                                match mode {
-                                    0 => { inputsens = inputsens - 0.1 },
-                                    1 => { vxdiv = vxdiv - inputsens;
-                                           vydiv = vydiv - inputsens; },
-                                    2 => { axdiv = axdiv - inputsens;
-                                           aydiv = aydiv - inputsens; },
-                                    4 => { jxdiv = jxdiv - inputsens;
-                                           jydiv = jydiv - inputsens; },
-                                    8 => { sxdiv = sxdiv - inputsens;
-                                           sydiv = sydiv - inputsens; },
-                                    _ => {},
-                                }
-                            },
-                            _ => {},
-                            }
-                            
-                        }
-                    }
+                    let mut series: Vec<(&[(f64, f64)], CColor)> = Vec::with_capacity(5);
+                    series.push((&zeropoint, CColor::White));
+                    if mode % 2 > 0  { series.push((&arrayv, CColor::Yellow)); }
+                    if mode % 4 > 1  { series.push((&arraya, CColor::Red)); }
+                    if mode % 8 > 3  { series.push((&arrayj, CColor::Green)); }
+                    if mode % 16 > 7 { series.push((&arrays, CColor::Blue)); }
+
+                    plot.update(terminal.backend_mut(), &series, cols, rows.saturating_sub(1))?;
+
+                    self.handle_event(&mut terminal, &mut plot, &mut cols, &mut rows, &mut mode, &mut quit, &mut inputsens, &mut vdiv, &mut adiv, &mut jdiv, &mut sdiv)?;
+
                 },
                 val if val == "ii".to_string() => {                             // take input without updating anything for async plugin
-                    let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-                    if event::poll(timeout)? {
-                        if let Event::Key(key) = event::read()? {
-                            match key.code { 
-                            KeyCode::Char('q') => {
-                                let _kill = Command::new("pkill")
-                                                        .arg("-f")
-                                                        .arg("OpenTabletDriver.Daemon")
-                                                        .output()
-                                                        .unwrap();
-                                return Ok(());
-                            },
-                            KeyCode::Left => {
-                                if mode > 0 { mode = mode - 1 }
-                                else { mode = 15 };
-                            },
-                            KeyCode::Right => {
-                                if mode < 15 { mode = mode + 1 }
-                                else { mode = 0 };
-                            },
-                            KeyCode::Up => {
-                                match mode {
-                                    0 => { inputsens = inputsens + 0.1 },
-                                    1 => { vxdiv = vxdiv + inputsens;
-                                           vydiv = vydiv + inputsens; },
-                                    2 => { axdiv = axdiv + inputsens;
-                                           aydiv = aydiv + inputsens; },
-                                    4 => { jxdiv = jxdiv + inputsens;
-                                           jydiv = jydiv + inputsens; },
-                                    8 => { sxdiv = sxdiv + inputsens;
-                                           sydiv = sydiv + inputsens; },
-                                    _ => {},
-                                }
-                            },
-                            KeyCode::Down => {
-                                match mode {
-                                    0 => { inputsens = inputsens - 0.1 },
-                                    1 => { vxdiv = vxdiv + inputsens;
-                                           vydiv = vydiv + inputsens; },
-                                    2 => { axdiv = axdiv + inputsens;
-                                           aydiv = aydiv + inputsens; },
-                                    4 => { jxdiv = jxdiv + inputsens;
-                                           jydiv = jydiv + inputsens; },
-                                    8 => { sxdiv = sxdiv + inputsens;
-                                           sydiv = sydiv + inputsens; },
-                                    _ => {},
-                                }
-                            },
-                            _ => {},
-                            }
-                            terminal.draw(|frame| self.draw(frame, arrayv, arraya, arrayj, arrays, mode, inputsens, zeropoint))?;
-                        }
-                    }   
+                    self.handle_event(&mut terminal, &mut plot, &mut cols, &mut rows, &mut mode, &mut quit, &mut inputsens, &mut vdiv, &mut adiv, &mut jdiv, &mut sdiv)?;
                 },
                 val if val == "tt".to_string() => {         // don't remember why lasttick matters, input?
                     let mut index = ARRAY_HISTORY - 1;
                     arrayv[0].0 = 0.0;
-                    arrayv[0].1 = vyinfo / vydiv;
+                    arrayv[0].1 = vyinfo / vdiv;
                     arraya[0].0 = 0.0;
-                    arraya[0].1 = ayinfo / aydiv;
+                    arraya[0].1 = ayinfo / adiv;
                     arrayj[0].0 = 0.0;
-                    arrayj[0].1 = jyinfo / jydiv;
+                    arrayj[0].1 = jyinfo / jdiv;
                     arrays[0].0 = 0.0;
-                    arrays[0].1 = syinfo / sydiv;
+                    arrays[0].1 = syinfo / sdiv;
                         
                     while index > 0 {
 
@@ -376,98 +293,104 @@ impl App {
                 }
                 _ => {},
             }
+            
+            if quit {
+                let _kill = Command::new("pkill")
+                                            .arg("-f")
+                                            .arg("OpenTabletDriver.Daemon")
+                                            .output()
+                                            .unwrap();
+                return Ok(());
+            }
         }
     }
 
-    fn draw(&self, frame: &mut Frame, arrayv: [(f64, f64); ARRAY_HISTORY],
-                                      arraya: [(f64, f64); ARRAY_HISTORY],
-                                      arrayj: [(f64, f64); ARRAY_HISTORY],
-                                      arrays: [(f64, f64); ARRAY_HISTORY],
-                                      mode: u8, 
-                                      inputsens: f64, 
-                                      zeropoint: [(f64, f64); 2]) {
-        self.render_animated_chart(frame, frame.area(), arrayv, arraya, arrayj, arrays, mode, inputsens, zeropoint);
+    fn handle_recieve(rec: &mpsc::Receiver<String>, info: &mut f64) {
+        let check: f64 = match rec.recv().unwrap().trim().parse() {
+            Ok(num) => num,
+            Err(_) => 0.01,
+        };
+        *info = check;
     }
 
-    fn render_animated_chart(&self, frame: &mut Frame, area: Rect, arrayv: [(f64, f64); ARRAY_HISTORY],
-                                                                   arraya: [(f64, f64); ARRAY_HISTORY],
-                                                                   arrayj: [(f64, f64); ARRAY_HISTORY],
-                                                                   arrays: [(f64, f64); ARRAY_HISTORY], 
-                                                                   mode: u8, 
-                                                                   inputsens: f64, 
-                                                                   zeropoint: [(f64, f64); 2]) {
-        let x_labels = vec![
-            match mode {
-                0 => {Span::raw(format!("Press right to change mode and start using pen. Input sensitivity can be changed here with up/down."))},
-                1 => {Span::raw(format!("V divisor can be changed here with up/down."))},
-                2 => {Span::raw(format!("A divisor can be changed here with up/down."))},
-                4 => {Span::raw(format!("J divisor can be changed here with up/down."))},
-                8 => {Span::raw(format!("S divisor can be changed here with up/down."))},
-                _ => {Span::raw(format!(""))},
-            }
-        ];
-
-        let datasets = vec![
-            Dataset::default()
-                .name("zeropoint")
-                .marker(symbols::Marker::Braille)
-                .style(Style::default())
-                .graph_type(GraphType::Line)
-                .data(&zeropoint),
-            if mode % 2 > 0 {
-                Dataset::default()
-                    .name("v")
-                    .marker(symbols::Marker::Braille)
-                    .style(Style::default().fg(Color::Yellow))
-                    .graph_type(GraphType::Scatter)
-                    .data(&arrayv) }
-            else {Dataset::default()},
-            if mode % 4 > 1 {
-                Dataset::default()
-                    .name("a")
-                    .marker(symbols::Marker::Braille)
-                    .style(Style::default().fg(Color::Red))
-                    .graph_type(GraphType::Scatter)
-                    .data(&arraya)
-            }
-            else {Dataset::default()},
-            if mode % 8 > 3 {
-                Dataset::default()
-                    .name("j")
-                    .marker(symbols::Marker::Braille)
-                    .style(Style::default().fg(Color::Green))
-                    .graph_type(GraphType::Scatter)
-                    .data(&arrayj)
-            }
-            else {Dataset::default()},
-            if mode % 16 > 7 {
-                Dataset::default()
-                    .name("s")
-                    .marker(symbols::Marker::Braille)
-                    .style(Style::default().fg(Color::Blue))
-                    .graph_type(GraphType::Scatter)
-                    .data(&arrays)
-            }
-            else {Dataset::default()}
-        ];
-
-        let chart = Chart::new(datasets)
-            .block(Block::default())
-            .x_axis(
-                Axis::default()
-                    .title(x_labels)
-                    .style(Style::default().fg(Color::Gray))
-                    .labels(["WHAT!".bold()])
-                    .bounds(self.window),
-            )
-            .y_axis(
-                Axis::default()
-                    .title("")
-                    .style(Style::default().fg(Color::Gray))
-                    .labels([inputsens.to_string().into(), mode.to_string().into(), "".bold()])
-                    .bounds(Y_WINDOW),
+    fn redraw_static(&self, terminal: &mut DefaultTerminal, plot: &mut FastPlot, mode: u8, inputsens: f64) -> Result<()> {
+        terminal.clear()?; 
+        terminal.draw(|frame| {
+            let area = frame.area();
+            let label = Rect::new(0, area.height.saturating_sub(1), area.width, 1);
+            let hint = match mode {
+                0 => "Right/Left: change mode. Up/Down: input sensitivity.",
+                1 => "V divisor: Up/Down.",
+                2 => "A divisor: Up/Down.",
+                4 => "J divisor: Up/Down.",
+                8 => "S divisor: Up/Down.",
+                _ => "",
+            };
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(format!("[{}] sens {:.1} | {}", mode, inputsens, hint)),
+                label,
             );
+        })?;
+        plot.reset();
+        Ok(())
+    }
 
-        frame.render_widget(&chart, area);
+    fn handle_event(&self, terminal: &mut DefaultTerminal, plot: &mut FastPlot, cols: &mut u16, rows: &mut u16, mode: &mut u8, quit: &mut bool, inputsens: &mut f64, vdiv: &mut f64,
+                                                                                                          adiv: &mut f64,
+                                                                                                          jdiv: &mut f64,
+                                                                                                          sdiv: &mut f64) -> Result<()> 
+    {  
+        let tick_rate = Duration::from_nanos(1);
+        let last_tick = Instant::now();  
+        let timeout = tick_rate.saturating_sub(last_tick.elapsed());
+
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) => {
+                    match key.code { 
+                    KeyCode::Char('q') => {
+                        *quit = true;
+                        return Ok(());
+                    },
+                    KeyCode::Left => {
+                        if *mode > 0 { *mode = *mode - 1 }
+                        else { *mode = 15 };
+                    },
+                    KeyCode::Right => {
+                        if *mode < 15 { *mode = *mode + 1 }
+                        else { *mode = 0 };
+                    },
+                    KeyCode::Up => {
+                        match *mode {
+                            0 => { *inputsens = *inputsens + 0.1 },
+                            1 => { *vdiv = *vdiv + *inputsens },
+                            2 => { *adiv = *adiv + *inputsens },
+                            4 => { *jdiv = *jdiv + *inputsens },
+                            8 => { *sdiv = *sdiv + *inputsens },
+                            _ => {},
+                        }
+                    },
+                    KeyCode::Down => {
+                        match *mode {
+                            0 => { *inputsens = *inputsens - 0.1 },
+                            1 => { *vdiv = *vdiv - *inputsens },
+                            2 => { *adiv = *adiv - *inputsens },
+                            4 => { *jdiv = *jdiv - *inputsens },
+                            8 => { *sdiv = *sdiv - *inputsens },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                    }
+                    self.redraw_static(terminal, plot, *mode, *inputsens)?;
+                },
+                Event::Resize(c, r) =>{
+                    *cols = c; *rows = r;
+                    self.redraw_static(terminal, plot, *mode, *inputsens)?;
+                },
+                _ => {},
+            }
+        }
+        Ok(())
     }
 }
